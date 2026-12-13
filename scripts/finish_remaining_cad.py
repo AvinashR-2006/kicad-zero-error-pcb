@@ -1,17 +1,29 @@
 """
-Finish any remaining unconnected items on bcbeni_main.kicad_pcb after cad.kicad.route
-using an exact 0.10mm octilinear A* pass on F.Cu / B.Cu + plane stitching vias.
+Generic post-cad.kicad.route Weighted A* (1.8x) finisher & plane-island stitcher.
+
+Usage:
+    cad server start
+    cad run finish_remaining_cad.py <path/to/board.kicad_pcb>
+
+Automatically:
+  1. Reads DRC unconnected_items & hole_clearance errors.
+  2. Auto-detects board bounds, mounting holes, and poured plane nets from zones.
+  3. Stitches isolated poured-plane islands (/GND, /+3V3, etc.) outside via clusters.
+  4. Bridges remaining disconnected signal islands on F.Cu/B.Cu using a 2mm
+     spatial-hashed 0.10mm Weighted A* enforcing hole_clearance >= 0.25mm,
+     with short In2.Cu escape fallback (2.5x cost) if F.Cu/B.Cu is boxed in.
+  5. Refills zones and verifies DRC.
 """
 
 import heapq
 import math
+import sys
 from collections import defaultdict
 
 from cad import kicad_pcb
 from kicode.board_types import Track, Via
 from kicode.geometry import Vector2
 
-BOARD = r"c:\Projects\Beni doop with AI\pcb\bcbeni_main.kicad_pcb"
 MM = 1_000_000
 GRID = 0.10  # mm
 W_MM = 0.15
@@ -19,10 +31,6 @@ CLR_MM = 0.126
 HOLE_CLR_MM = 0.252  # > 0.25mm board constraint
 VIA_D_MM = 0.50
 VIA_DRILL_MM = 0.30
-X_MIN, X_MAX = -54.0, 54.0
-Y_MIN, Y_MAX = -34.0, 34.0
-NX = int(round((X_MAX - X_MIN) / GRID)) + 1
-NY = int(round((Y_MAX - Y_MIN) / GRID)) + 1
 
 DIRS = [
     (1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
@@ -47,73 +55,52 @@ def seg_pt_dist(px, py, ax, ay, bx, by):
     return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
 
 
-def g2mm(ix, iy):
-    return X_MIN + ix * GRID, Y_MIN + iy * GRID
-
-
-def mm2g(x, y):
-    ix = max(0, min(NX - 1, int(round((x - X_MIN) / GRID))))
-    iy = max(0, min(NY - 1, int(round((y - Y_MIN) / GRID))))
-    return ix, iy
-
-
 def main():
-    drc0 = kicad_pcb.drc(BOARD)
+    if len(sys.argv) < 2:
+        print("Usage: cad run finish_remaining_cad.py <board.kicad_pcb>")
+        sys.exit(2)
+    board_path = sys.argv[1]
+
+    drc0 = kicad_pcb.drc(board_path)
     unconn_lines = [l for l in drc0.human_lines() if "unconnected_items" in l or "hole_clearance" in l]
     print(f"Initial DRC ok={drc0.ok}, target_lines={len(unconn_lines)}")
     if not unconn_lines:
         return
 
-    with kicad_pcb.edit(BOARD) as b:
+    board_r = kicad_pcb.read(board_path)
+    plane_nets = {z.net for z in board_r.zones if getattr(z, "net", None)} or {"/GND", "/+3V3"}
+
+    with kicad_pcb.edit(board_path) as b:
         f_cu = b.get_layer_by_name("F.Cu")
         b_cu = b.get_layer_by_name("B.Cu")
         in2_cu = b.get_layer_by_name("In2.Cu")
         nets_by_name = {n.name: n for n in b.get_nets()}
 
-        # Remove any tracks/vias near hole_clearance violations from previous pass so they re-route cleanly
-        hc_spots = []
-        for l in unconn_lines:
-            if "hole_clearance" in l and "[" in l:
-                try:
-                    cstr = l.split(" at (")[1].split(") mm:")[0]
-                    hx_c, hy_c = [float(c.strip()) for c in cstr.split(",")]
-                    for net_cand in ("/DRVOFF", "/DRV_NFAULT"):
-                        if f"[{net_cand}]" in l:
-                            hc_spots.append((net_cand, hx_c, hy_c))
-                except Exception:
-                    pass
-        if hc_spots:
-            to_del = []
-            for t in b.get_tracks():
-                tn = t.net.name if t.net else ""
-                if tn not in ("/DRVOFF", "/DRV_NFAULT"):
-                    continue
-                if to_mm(t.width) > 0.155:
-                    continue
-                mx = (to_mm(t.start.x) + to_mm(t.end.x)) / 2.0
-                my = (to_mm(t.start.y) + to_mm(t.end.y)) / 2.0
-                if any(tn == hn and math.hypot(mx - hx_c, my - hy_c) < 1.5 for hn, hx_c, hy_c in hc_spots):
-                    to_del.append(t)
-            for v in b.get_vias():
-                vn = v.net.name if v.net else ""
-                if vn not in ("/DRVOFF", "/DRV_NFAULT"):
-                    continue
-                vx, vy = to_mm(v.position.x), to_mm(v.position.y)
-                if any(vn == hn and math.hypot(vx - hx_c, vy - hy_c) < 1.5 for hn, hx_c, hy_c in hc_spots):
-                    to_del.append(v)
-            if to_del:
-                b.remove_items(to_del)
-                print(f"Removed {len(to_del)} items near hole_clearance spots for clean re-route")
-
         tracks = list(b.get_tracks())
         vias = list(b.get_vias())
         pads = list(b.get_pads())
 
-        # Collect pad bounding boxes (x, y, hx, hy, net, layers_set)
+        # Auto-compute board bounding box from pads (+8mm margin)
+        pxs = [to_mm(p.position.x) for p in pads]
+        pys = [to_mm(p.position.y) for p in pads]
+        X_MIN, X_MAX = min(pxs) - 8.0, max(pxs) + 8.0
+        Y_MIN, Y_MAX = min(pys) - 8.0, max(pys) + 8.0
+        NX = int(round((X_MAX - X_MIN) / GRID)) + 1
+        NY = int(round((Y_MAX - Y_MIN) / GRID)) + 1
+
+        def g2mm(ix, iy):
+            return X_MIN + ix * GRID, Y_MIN + iy * GRID
+
+        def mm2g(x, y):
+            ix = max(0, min(NX - 1, int(round((x - X_MIN) / GRID))))
+            iy = max(0, min(NY - 1, int(round((y - Y_MIN) / GRID))))
+            return ix, iy
+
+        # Collect pad bounding boxes and large NPTH/mounting holes
         pad_info = []
+        holes = []
         for p in pads:
             px, py = to_mm(p.position.x), to_mm(p.position.y)
-            # Estimate pad half-size conservatively from padstack
             ps = p.padstack
             hx, hy = 0.45, 0.45
             try:
@@ -121,11 +108,18 @@ def main():
                 hx, hy = to_mm(sz.x) / 2.0, to_mm(sz.y) / 2.0
             except Exception:
                 pass
+            try:
+                dsz = ps.drill.size
+                dr = max(to_mm(dsz.x), to_mm(dsz.y)) / 2.0
+                if dr >= 1.0:
+                    holes.append((px, py, dr + 0.5))
+            except Exception:
+                pass
             layers_set = set(ps.layers)
             nname = p.net.name if p.net else ""
             pad_info.append((px, py, hx, hy, nname, layers_set))
 
-        # Spatial hash (2mm buckets) for O(1) clearance checks
+        # 2mm spatial hash for O(1) clearance checks
         CELL = 2.0
         pad_grid = defaultdict(list)
         trk_grid = defaultdict(list)
@@ -165,12 +159,11 @@ def main():
             reg_via(v)
 
         def item_clear_track(x, y, r, layer_id, net_name):
-            if abs(x) > 53.5 or abs(y) > 33.5:
+            if x < X_MIN + 1.0 or x > X_MAX - 1.0 or y < Y_MIN + 1.0 or y > Y_MAX - 1.0:
                 return False
-            for mh_x in (-51.0, 51.0):
-                for mh_y in (-31.0, 31.0):
-                    if math.hypot(x - mh_x, y - mh_y) < 3.0:
-                        return False
+            for hx_m, hy_m, hr_m in holes:
+                if math.hypot(x - hx_m, y - hy_m) < (hr_m + r):
+                    return False
             bkey = (int(math.floor(x / CELL)), int(math.floor(y / CELL)))
             for px, py, hx, hy, pnet, players in pad_grid.get(bkey, ()):
                 if pnet == net_name or layer_id not in players:
@@ -197,7 +190,6 @@ def main():
             hr = VIA_DRILL_MM / 2.0
             if not (item_clear_track(x, y, vr, f_cu, net_name) and item_clear_track(x, y, vr, b_cu, net_name)):
                 return False
-            # Also enforce hole_clearance from this via's drill hole to other-net copper
             bkey = (int(math.floor(x / CELL)), int(math.floor(y / CELL)))
             for px, py, hx, hy, pnet, players in pad_grid.get(bkey, ()):
                 if pnet == net_name:
@@ -211,28 +203,24 @@ def main():
                     return False
             return True
 
-        # 1. Fix any /GND or /+3V3 unconnected track/via items by adding a clear stitching via
+        # 1. Stitch isolated poured-plane islands outside via clusters
         for line in unconn_lines:
-            for pnet in ("/GND", "/+3V3"):
+            for pnet in plane_nets:
                 if f"[{pnet}]" not in line:
                     continue
-                # Extract coordinate "(x, y) mm:"
                 try:
                     coord_str = line.split(" at (")[1].split(") mm:")[0]
                     ux, uy = [float(c.strip()) for c in coord_str.split(",")]
                 except Exception:
                     continue
-                # Find nearest track of pnet within 3mm
-                best_t = None
-                best_d = 999.0
+                best_t, best_d = None, 999.0
                 for t in tracks:
                     if not t.net or t.net.name != pnet:
                         continue
                     d = seg_pt_dist(ux, uy, to_mm(t.start.x), to_mm(t.start.y), to_mm(t.end.x), to_mm(t.end.y))
                     if d < best_d:
-                        best_d = d
-                        best_t = t
-                if best_t and best_d < 3.0:
+                        best_d, best_t = d, t
+                if best_t and best_d < 3.5:
                     sx, sy = to_mm(best_t.start.x), to_mm(best_t.start.y)
                     ex, ey = to_mm(best_t.end.x), to_mm(best_t.end.y)
                     placed = False
@@ -246,36 +234,32 @@ def main():
                                 vx = ax + rad * math.cos(math.radians(ang))
                                 vy = ay + rad * math.sin(math.radians(ang))
                                 if via_clear(vx, vy, pnet) and item_clear_track((ax + vx) / 2, (ay + vy) / 2, 0.08, f_cu, pnet):
-                                    new_items = []
-                                    if rad > 0.05:
-                                        nt = Track()
-                                        nt.start = Vector2.from_xy(from_mm(ax), from_mm(ay))
-                                        nt.end = Vector2.from_xy(from_mm(vx), from_mm(vy))
-                                        nt.width = from_mm(0.16)
-                                        nt.layer = f_cu
-                                        nt.net = nets_by_name[pnet]
-                                        new_items.append(nt)
-                                        tracks.append(nt)
-                                        reg_trk(nt)
+                                    nt = Track()
+                                    nt.start = Vector2.from_xy(from_mm(ax), from_mm(ay))
+                                    nt.end = Vector2.from_xy(from_mm(vx), from_mm(vy))
+                                    nt.width = from_mm(0.16)
+                                    nt.layer = f_cu
+                                    nt.net = nets_by_name[pnet]
                                     nv = Via()
                                     nv.position = Vector2.from_xy(from_mm(vx), from_mm(vy))
                                     nv.diameter = from_mm(VIA_D_MM)
                                     nv.drill_diameter = from_mm(VIA_DRILL_MM)
                                     nv.net = nets_by_name[pnet]
-                                    new_items.append(nv)
+                                    b.create_items([nt, nv])
+                                    tracks.append(nt)
                                     vias.append(nv)
+                                    reg_trk(nt)
                                     reg_via(nv)
-                                    b.create_items(new_items)
                                     print(f"Stitched {pnet} via at ({vx:.2f}, {vy:.2f}) from ({ax:.2f}, {ay:.2f})")
                                     placed = True
                                     break
 
-        # 2. Identify remaining signal nets with unconnected items
+        # 2. Bridge remaining disconnected non-plane signal nets
         target_nets = []
         for line in unconn_lines:
             if "[" in line and "]" in line:
                 n = line.split("[")[1].split("]")[0]
-                if n not in ("/GND", "/+3V3") and n not in target_nets:
+                if n not in plane_nets and n not in target_nets:
                     target_nets.append(n)
         print("Target signal nets to finish:", target_nets)
 
@@ -284,15 +268,11 @@ def main():
             if not net_obj:
                 continue
 
-            # Build islands of (pts_on_layer) for this net
             def get_islands():
-                nodes = []  # (x, y, layer_id, item_idx)
-                adj = defaultdict(set)
                 net_tracks = [t for t in tracks if t.net and t.net.name == nname]
                 net_vias = [v for v in vias if v.net and v.net.name == nname]
                 net_pads = [(px, py, players) for (px, py, hx, hy, pn, players) in pad_info if pn == nname]
-
-                items = []  # ('P', x, y, layers), ('T', sx, sy, ex, ey, layer), ('V', x, y)
+                items = []
                 for px, py, players in net_pads:
                     items.append(("P", px, py, players))
                 for t in net_tracks:
@@ -320,7 +300,6 @@ def main():
 
                 for i in range(len(items)):
                     for j in range(i + 1, len(items)):
-                        # Check if they touch
                         it_i, it_j = items[i], items[j]
                         touch = False
                         for x1, y1, l1 in item_pts(it_i):
@@ -354,25 +333,19 @@ def main():
                     print(f"  {nname}: 1 island (fully connected!)")
                     break
                 print(f"  {nname}: {len(islands)} islands, routing bridge...")
-                # Pick closest pair of points; search from smaller island outward
                 src_pts = islands[0]
                 dst_pts = [pt for isl in islands[1:] for pt in isl]
                 if len(src_pts) > len(dst_pts):
                     src_pts, dst_pts = dst_pts, src_pts
-                best_pair = min(
+                _, s_pt, d_pt = min(
                     ((math.hypot(s[0] - d[0], s[1] - d[1]), s, d) for s in src_pts for d in dst_pts),
                     key=lambda x: x[0],
                 )
-                _, s_pt, d_pt = best_pair
+                gx_d, gy_d = mm2g(d_pt[0], d_pt[1])
 
-                # Full-board bounding box so wide detours always succeed
-                ix0, iy0 = 0, 0
-                ix1, iy1 = NX - 1, NY - 1
-
-                # Precompute blocked cells lazily
-                cache = {}
+                cache, vcache = {}, {}
                 def is_free(ix, iy, lid):
-                    if ix < ix0 or ix > ix1 or iy < iy0 or iy > iy1:
+                    if ix < 0 or ix >= NX or iy < 0 or iy >= NY:
                         return False
                     k = (ix, iy, lid)
                     if k not in cache:
@@ -380,7 +353,6 @@ def main():
                         cache[k] = item_clear_track(gx, gy, W_MM / 2.0, lid, nname)
                     return cache[k]
 
-                vcache = {}
                 def is_via_free(ix, iy):
                     k = (ix, iy)
                     if k not in vcache:
@@ -388,15 +360,9 @@ def main():
                         vcache[k] = via_clear(gx, gy, nname)
                     return vcache[k]
 
-                # Seed A* from all points in src_pts that have a clear grid neighbor
-                gx_d, gy_d = mm2g(d_pt[0], d_pt[1])
                 def run_astar(allow_in2):
-                    pq = []
-                    g_score = {}
-                    parent_map = {}
-                    start_anchor = {}
+                    pq, g_score, parent_map, start_anchor = [], {}, {}, {}
                     valid_layers = (f_cu, b_cu, in2_cu) if allow_in2 else (f_cu, b_cu)
-
                     for sx, sy, sl in src_pts:
                         if sl not in valid_layers:
                             continue
@@ -424,8 +390,7 @@ def main():
                                 if is_free(tx, ty, dl):
                                     targets[(tx, ty, dl)] = (dx_p, dy_p, dl)
 
-                    found_node = None
-                    steps = 0
+                    found_node, steps = None, 0
                     while pq and steps < 800_000:
                         steps += 1
                         _, cur = heapq.heappop(pq)
@@ -464,18 +429,16 @@ def main():
                     found, parent_map, start_anchor, targets, steps = run_astar(True)
 
                 if not found:
-                    print(f"    FAILED A* for {nname} after {steps} steps (src={len(src_pts)}, dst={len(dst_pts)}, targets={len(targets)})")
+                    print(f"    FAILED A* for {nname} after {steps} steps")
                     break
 
-                # Reconstruct path
                 path = []
                 cur = found
                 while cur is not None:
                     path.append(cur)
                     cur = parent_map[cur]
                 path.reverse()
-                s_anc = start_anchor[path[0]]
-                d_anc = targets[path[-1]]
+                s_anc, d_anc = start_anchor[path[0]], targets[path[-1]]
 
                 new_items = []
                 def add_t(p1, p2, lid):
@@ -494,8 +457,7 @@ def main():
                 p_start = g2mm(path[0][0], path[0][1])
                 add_t((s_anc[0], s_anc[1]), p_start, s_anc[2])
                 for a, b_node in zip(path, path[1:]):
-                    pa = g2mm(a[0], a[1])
-                    pb = g2mm(b_node[0], b_node[1])
+                    pa, pb = g2mm(a[0], a[1]), g2mm(b_node[0], b_node[1])
                     if a[2] != b_node[2]:
                         nv = Via()
                         nv.position = Vector2.from_xy(from_mm(pa[0]), from_mm(pa[1]))
@@ -514,7 +476,7 @@ def main():
 
         b.refill_zones()
 
-    drc1 = kicad_pcb.drc(BOARD)
+    drc1 = kicad_pcb.drc(board_path)
     lines1 = [l for l in drc1.human_lines() if l.startswith("error:")]
     print(f"Final DRC ok={drc1.ok}, error_lines={len(lines1)}")
     for l in lines1[:30]:
